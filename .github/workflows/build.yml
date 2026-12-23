@@ -7,13 +7,18 @@
 # (#620). It differs only in the documented parameters, listed in its PR.
 # Anything else (another trigger, permission or secret) makes it a T1 change.
 #
-# TRIGGERS (managing, 23 Dec):
+# TRIGGERS AND RECORDING (managing rulings on #620, 23 Dec):
 #   - push to development only. A merge to development builds and records
 #     the image for staging. enhancement/v3-revamp pushes build nothing.
-#   - workflow_dispatch, on development (rebuild and record) or
-#     enhancement/v3-revamp (dry run: build and push, never record). Other
-#     refs stop in the gate. This repo has no sg/V3INT: its v3 code is on
-#     enhancement/v3-revamp, which its build role trusts in place of
+#   - workflow_dispatch. A dispatch on development may record (Q1: same
+#     branch trust as a push; the path for re-running a failed or cancelled
+#     run and for the monthly rebuild). Every other ref builds only and
+#     never records.
+#   - Images are pushed only from development and enhancement/v3-revamp
+#     (Q2: the Thursday dry run deploys its images to staging through a
+#     deliberate deploy.yml dispatch); any other ref is push: false. Other
+#     refs also stop in the gate. This repo has no sg/V3INT: its v3 code is
+#     on enhancement/v3-revamp, which its build role trusts in place of
 #     sg/V3INT (samvyo-infra RUNBOOK, the samvyo-build-react-native-demo-
 #     app-server exception). Remove that ref at the v3 development merge.
 #   Banned here: pull_request_target and workflow_run (samvyo-infra RUNBOOK,
@@ -25,9 +30,12 @@
 #     is refused by AWS.
 #   - The build job alone gets id-token: write. Every other job has no
 #     cloud identity.
-#   - record mints a samvyo-ci installation token limited to samvyo-infra
-#     and actions: write. Dispatching deploy.yml is a claim: deploy.yml
-#     checks the build in ECR before anything is recorded.
+#   - record runs in the staging-record environment (S1): SAMVYO_CI_APP_KEY
+#     is a secret of that environment only, and its deployment-branch
+#     policy allows development only, so no other branch can read the key.
+#     It mints a samvyo-ci installation token limited to samvyo-infra and
+#     actions: write. Dispatching deploy.yml is a claim: deploy.yml checks
+#     the build in ECR before anything is recorded.
 name: build
 
 on:
@@ -38,11 +46,16 @@ on:
 permissions: {}
 
 # One build per branch at a time, in push order, so records reach
-# deploy.yml's queue oldest first. A running build always finishes; a newer
-# push replaces a pending one (only the newest waiting commit is built).
+# deploy.yml's queue oldest first. Queue, never drop (M1): without
+# `queue: max` GitHub keeps one pending run per group and cancels it when a
+# newer one arrives, and the cancelled push's commits would never be
+# secret-scanned (the next run scans from its tip). With it every push runs
+# its own scan and builds, in order (up to 100 pending, as samvyo-infra
+# deploy.yml). actionlint 1.7.7 doesn't know `queue` yet.
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   gate:
@@ -151,13 +164,15 @@ jobs:
     uses: Samvyo/samvyo-infra/.github/workflows/build-image.yml@main
     with:
       image: react-native-demo-app-server
+      push: ${{ github.ref == 'refs/heads/development' || github.ref == 'refs/heads/enhancement/v3-revamp' }}
 
-  # Record only from development. A dispatch on enhancement/v3-revamp stops
-  # after build.
+  # Record only from development, a push or a dispatch (Q1). Every other ref
+  # stops after build.
   record:
     name: Record for staging
     needs: build
     if: github.ref == 'refs/heads/development'
+    environment: staging-record
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
