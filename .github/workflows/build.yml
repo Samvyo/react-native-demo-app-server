@@ -13,7 +13,9 @@
 #   - workflow_dispatch. A dispatch on development may record (Q1: same
 #     branch trust as a push; the path for re-running a failed or cancelled
 #     run and for the monthly rebuild). Every other ref builds only and
-#     never records.
+#     never records. The monthly rebuild (PLAN 11 row 6) is a dispatch with
+#     rebuild: true: build-image.yml salts the reuse key, so the image is
+#     built afresh (new base layers) instead of reusing in-<key> (lane B S1).
 #   - Images are pushed only from development and enhancement/v3-revamp
 #     (Q2: the Thursday dry run deploys its images to staging through a
 #     deliberate deploy.yml dispatch); any other ref is push: false. Other
@@ -42,6 +44,11 @@ on:
   push:
     branches: [development]
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Build afresh, ignoring an existing build of the same inputs (the monthly rebuild)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -165,6 +172,7 @@ jobs:
     with:
       image: react-native-demo-app-server
       push: ${{ github.ref == 'refs/heads/development' || github.ref == 'refs/heads/enhancement/v3-revamp' }}
+      rebuild: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild }}
 
   # Record only from development, a push or a dispatch (Q1). Every other ref
   # stops after build.
