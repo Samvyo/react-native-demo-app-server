@@ -1,0 +1,187 @@
+# Build the demo app server image into ECR and record it for staging.
+#
+# PIPELINE: gate (unit tests) + secret scan -> build (samvyo-infra
+# build-image.yml) -> record (dispatch samvyo-infra deploy.yml for staging).
+#
+# Derived from the Lane F caller template, samvyo-app-server's build.yml
+# (#620). It differs only in the documented parameters, listed in its PR.
+# Anything else (another trigger, permission or secret) makes it a T1 change.
+#
+# TRIGGERS (managing, 23 Dec):
+#   - push to development only. A merge to development builds and records
+#     the image for staging. enhancement/v3-revamp pushes build nothing.
+#   - workflow_dispatch, on development (rebuild and record) or
+#     enhancement/v3-revamp (dry run: build and push, never record). Other
+#     refs stop in the gate. This repo has no sg/V3INT: its v3 code is on
+#     enhancement/v3-revamp, which its build role trusts in place of
+#     sg/V3INT (samvyo-infra RUNBOOK, the samvyo-build-react-native-demo-
+#     app-server exception). Remove that ref at the v3 development merge.
+#   Banned here: pull_request_target and workflow_run (samvyo-infra RUNBOOK,
+#   review S2).
+#
+# TRUST (samvyo-infra docs/RUNBOOK.md, "Deploy identities"):
+#   - build-image.yml is called at @main literally. The build role trusts only
+#     job_workflow_ref build-image.yml@refs/heads/main, so a SHA or tag here
+#     is refused by AWS.
+#   - The build job alone gets id-token: write. Every other job has no
+#     cloud identity.
+#   - record mints a samvyo-ci installation token limited to samvyo-infra
+#     and actions: write. Dispatching deploy.yml is a claim: deploy.yml
+#     checks the build in ECR before anything is recorded.
+name: build
+
+on:
+  push:
+    branches: [development]
+  workflow_dispatch:
+
+permissions: {}
+
+# One build per branch at a time, in push order, so records reach
+# deploy.yml's queue oldest first. A running build always finishes; a newer
+# push replaces a pending one (only the newest waiting commit is built).
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Allowed ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "$REF" in
+            refs/heads/development|refs/heads/enhancement/v3-revamp) ;;
+            *) echo "::error::build.yml runs on development or enhancement/v3-revamp only, not $REF"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Node 18 = the node:18-alpine base image in the dockerfile. Node 18
+      # is end-of-life; moving the base is tracked on this repo.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 18
+
+      # --legacy-peer-deps, as the dockerfile's install.
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      # node --test test/*.test.js: local listeners on ephemeral ports only.
+      - name: Run unit tests
+        run: npm test
+        env:
+          NODE_ENV: test
+
+  # Secret scan of the commits this build adds: on a push, before..sha; on a
+  # dispatch, the commits HEAD brings over its first parent. Existing test
+  # fixtures are not rescanned. Any finding fails the build.
+  #   - gitleaks is a release binary checked by sha256, not an action.
+  #   - --config is a file this workflow writes (gitleaks' default rules), so
+  #     a .gitleaks.toml committed to the repo can't switch rules off. Inline
+  #     gitleaks:allow comments and .gitleaksignore entries still apply: they
+  #     are visible in review.
+  #   - --redact keeps any finding's value out of the log.
+  #   - A push whose before isn't in history (a force push, a new branch)
+  #     fails closed: scan the range by hand, then dispatch.
+  gitleaks:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          d="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$d"
+          curl -fsSL --proto '=https' -o "$d/$f" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
+          echo "${GITLEAKS_SHA256}  $d/$f" | sha256sum -c -
+          tar -xzf "$d/$f" -C "$d" gitleaks
+          printf '[extend]\nuseDefault = true\n' > "$d/ci.toml"
+
+      - name: Scan new commits
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            if ! printf '%s' "$BEFORE" | grep -Eqx '[0-9a-f]{40}' \
+               || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] \
+               || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              echo "::error::push range unknown (before=${BEFORE:-none}); scan it by hand, then dispatch"
+              exit 1
+            fi
+            range="${BEFORE}..${SHA}"
+          else
+            range="${SHA}~1..${SHA}"
+          fi
+          echo "scanning $range"
+          "$RUNNER_TEMP/gitleaks/gitleaks" git \
+            --config "$RUNNER_TEMP/gitleaks/ci.toml" \
+            --log-opts="$range" \
+            --redact --no-banner --exit-code 1 .
+
+  build:
+    needs: [gate, gitleaks]
+    permissions:
+      contents: read
+      id-token: write
+    uses: Samvyo/samvyo-infra/.github/workflows/build-image.yml@main
+    with:
+      image: react-native-demo-app-server
+
+  # Record only from development. A dispatch on enhancement/v3-revamp stops
+  # after build.
+  record:
+    name: Record for staging
+    needs: build
+    if: github.ref == 'refs/heads/development'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.SAMVYO_CI_APP_ID }}
+          private-key: ${{ secrets.SAMVYO_CI_APP_KEY }}
+          owner: Samvyo
+          repositories: samvyo-infra
+          permission-actions: write
+
+      - name: Dispatch deploy.yml
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SHA: ${{ github.sha }}
+          KEY: ${{ needs.build.outputs.key }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEY" | grep -Eqx '[0-9a-f]{64}' || { echo "::error::build gave no key"; exit 1; }
+          gh workflow run deploy.yml -R Samvyo/samvyo-infra --ref main \
+            -f environment=staging \
+            -f service=react-native-demo-app-server \
+            -f source_sha="$SHA" \
+            -f key="$KEY"
+          echo "dispatched deploy.yml: staging samvyo-app-server ${SHA} key ${KEY:0:12}"
