@@ -1,22 +1,30 @@
-# Build the demo app server image into ECR and record it for staging.
+# Build the demo app server image into ECR: record it for staging (development),
+# or build it for production (main).
 #
 # PIPELINE: gate (unit tests) + secret scan -> build (samvyo-infra
-# build-image.yml) -> record (dispatch samvyo-infra deploy.yml for staging).
+# build-image.yml) -> record (dispatch samvyo-infra deploy.yml for staging;
+# development only).
 #
 # Derived from the Lane F caller template, samvyo-app-server's build.yml
 # (#620). It differs only in the documented parameters, listed in its PR.
 # Anything else (another trigger, permission or secret) makes it a T1 change.
 #
 # TRIGGERS AND RECORDING (managing rulings on #620, 23 Dec):
-#   - push to development only. A merge to development builds and records
-#     the image for staging. enhancement/v3-revamp pushes build nothing.
+#   - push to development: builds and records the image for staging.
+#   - push to main (I1(b), managing 26 Dec): builds the production image and
+#     records nothing. Production takes only images built on main (R-M1);
+#     promote.yml writes release/production from a reviewed entry naming the
+#     main run's commit and key. On main, build-image.yml itself always
+#     builds fresh (salted key: no image built on another branch is reused)
+#     and uses no gha cache; nothing here controls that (managing, 26 Dec).
+#   - enhancement/v3-revamp pushes build nothing.
 #   - workflow_dispatch. A dispatch on development may record (Q1: same
 #     branch trust as a push; the path for re-running a failed or cancelled
 #     run and for the monthly rebuild). Every other ref builds only and
 #     never records. The monthly rebuild (PLAN 11 row 6) is a dispatch with
 #     rebuild: true: build-image.yml salts the reuse key, so the image is
 #     built afresh (new base layers) instead of reusing in-<key> (lane B S1).
-#   - Images are pushed only from development and enhancement/v3-revamp
+#   - Images are pushed only from development, main and enhancement/v3-revamp
 #     (Q2: the Thursday dry run deploys its images to staging through a
 #     deliberate deploy.yml dispatch); any other ref is push: false. Other
 #     refs also stop in the gate. This repo has no sg/V3INT: its v3 code is
@@ -42,7 +50,7 @@ name: build
 
 on:
   push:
-    branches: [development]
+    branches: [development, main]
   workflow_dispatch:
     inputs:
       rebuild:
@@ -77,8 +85,8 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           case "$REF" in
-            refs/heads/development|refs/heads/enhancement/v3-revamp) ;;
-            *) echo "::error::build.yml runs on development or enhancement/v3-revamp only, not $REF"; exit 1 ;;
+            refs/heads/development|refs/heads/main|refs/heads/enhancement/v3-revamp) ;;
+            *) echo "::error::build.yml runs on development, main or enhancement/v3-revamp only, not $REF"; exit 1 ;;
           esac
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -171,11 +179,11 @@ jobs:
     uses: Samvyo/samvyo-infra/.github/workflows/build-image.yml@main
     with:
       image: react-native-demo-app-server
-      push: ${{ github.ref == 'refs/heads/development' || github.ref == 'refs/heads/enhancement/v3-revamp' }}
+      push: ${{ github.ref == 'refs/heads/development' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/enhancement/v3-revamp' }}
       rebuild: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild }}
 
   # Record only from development, a push or a dispatch (Q1). Every other ref
-  # stops after build.
+  # stops after build. Never on main: production's record is promote.yml's.
   record:
     name: Record for staging
     needs: build
